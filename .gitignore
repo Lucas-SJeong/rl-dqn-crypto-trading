@@ -1,0 +1,8 @@
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+data/*.csv
+weights/*.h5
+*.h5
+.DS_Store
