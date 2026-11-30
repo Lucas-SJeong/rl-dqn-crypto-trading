@@ -76,6 +76,14 @@ The discrete action space consists of `{BUY (0), SELL (1), HOLD (2)}`. To keep p
 
 Four single-factor sweeps were conducted with isolated weight checkpoints to measure sensitivity of out-of-sample cumulative log-return to core RL hyperparameters:
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="./assets/ablation-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="./assets/ablation-light.png" />
+  <img alt="TDQN Hyperparameter Ablation Study" src="./assets/ablation-dark.png" width="100%" />
+</picture>
+
+<br />
+
 ### Optimal Configuration Summary
 
 | Hyperparameter | Sweep Range | Optimal Value | Peak Profit (Log-Return) | Observed RL Behavior |
