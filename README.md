@@ -49,26 +49,39 @@ The discrete action space consists of `{BUY (0), SELL (1), HOLD (2)}`. To keep p
 | **Short (`SHORT_INVENTORY`)** | `BUY`, `HOLD` | Close Short position and realize reward, or keep holding |
 
 ### Reward Function & Intermittent Horizon
-- **Sparse Realized Log-Return:** Reward $r_t = 0$ while flat or holding an open trade. Upon closing a position (or forced close at episode termination), the agent receives the scale-invariant log-return:
-  $$r_t = \ln\!\left(\frac{P_{\text{sell}}}{P_{\text{buy}}}\right)$$
-  Using log-returns makes rewards additive over multi-trade horizons and scale-invariant across different assets (`LRC/USDT` → `BTC/USDT`).
-- **Stochastic Intermittent Steps:** Rather than forcing daily turnover, each training episode starts at a randomized offset $t_0 \in [1, 100]$ and steps forward by $\Delta t = \max(1, \lfloor \mathcal{N}(10, 5^2) \rfloor + 1)$ days to promote multi-day trend capture and reduce overfitting to fixed calendar alignments.
+
+**Sparse Realized Log-Return:** Reward $r_t = 0$ while flat or holding an open trade. Upon closing a position (or forced close at episode termination), the agent receives the scale-invariant log-return:
+
+```math
+r_t = \ln\left(\frac{P_{\text{sell}}}{P_{\text{buy}}}\right)
+```
+
+Using log-returns makes rewards additive over multi-trade horizons and scale-invariant across different assets (`LRC/USDT` → `BTC/USDT`).
+
+**Stochastic Intermittent Steps:** Rather than forcing daily turnover, each training episode starts at a randomized offset $t_0 \in [1, 100]$ and steps forward by $\Delta t = \max(1, \lfloor \mathcal{N}(10, 5^2) \rfloor + 1)$ days to promote multi-day trend capture and reduce overfitting to fixed calendar alignments.
 
 ---
 
 ## 3. Learning Algorithm & Policies
 
-1. **Q-Network Function Approximator (`src/model.py`):**
-   A feedforward MLP (`12 → Dense(64, ReLU) → Dense(64, ReLU) → Dense(3, linear)`) maps continuous state vectors to action-value estimates $Q(s, a; \theta)$, optimized with **Adam** against **Mean Squared Error (MSE)** loss.
-2. **$n$-Step TD Bootstrapping with Target Network (`src/trainer.py`):**
-   With horizon $n = 3$ and discount factor $\gamma = 0.95$, each delayed transition at $\tau = t - n + 1$ forms its bootstrapped return target using the frozen target network $\theta^-$:
-   $$G_{\tau:\tau+n} = \sum_{k=\tau+1}^{\min(\tau+n,\, T)} \gamma^{k-\tau-1} r_k + \mathbf{1}_{[\tau+n < T]} \, \gamma^n Q(s_{\tau+n}, a_{\tau+n}; \theta^-)$$
-   Holding $\theta^-$ fixed during an episode mitigates moving-target instability; weights synchronize via hard copy ($\theta^- \leftarrow \theta$) at episode completion.
-3. **Experience Replay (`src/agent.py`):**
-   Tuples $(s_\tau, a_\tau, G_{\tau:\tau+n})$ are pushed into a circular replay buffer (`maxlen = 50`). Once buffer occupancy exceeds `start_replay = 30`, uniform random mini-batches break temporal autocorrelation between sequential candlestick transitions.
-4. **Behavior vs. Execution Policy Separation (`src/agent.py`):**
-   - **Training (Behavior Policy):** Inventory-masked decaying $\varepsilon$-greedy ($\varepsilon_0 = 1.0 \to \varepsilon_{\min} = 0.1$) with uniform random tie-breaking `argmax`.
-   - **Evaluation (Execution Policy):** Applies Softmax over predicted Q-values, $\pi(a \mid s) = \operatorname{softmax}(Q(s, \cdot))$, and triggers an entry/exit only when $\pi(a \mid s) > \theta_{\text{threshold}}$. This confidence gate suppresses marginal, noise-driven signals.
+### 1. Q-Network Function Approximator (`src/model.py`)
+A feedforward MLP (`12 → Dense(64, ReLU) → Dense(64, ReLU) → Dense(3, linear)`) maps continuous state vectors to action-value estimates $Q(s, a; \theta)$, optimized with **Adam** against **Mean Squared Error (MSE)** loss.
+
+### 2. $n$-Step TD Bootstrapping with Target Network (`src/trainer.py`)
+With horizon $n = 3$ and discount factor $\gamma = 0.95$, each delayed transition at $\tau = t - n + 1$ forms its bootstrapped return target using the frozen target network $\theta^-$:
+
+```math
+G_{\tau:\tau+n} = \sum_{k=\tau+1}^{\min(\tau+n,\, T)} \gamma^{k-\tau-1} r_k + \mathbf{1}_{[\tau+n < T]} \, \gamma^n Q(s_{\tau+n}, a_{\tau+n}; \theta^-)
+```
+
+Holding $\theta^-$ fixed during an episode mitigates moving-target instability; weights synchronize via hard copy ($\theta^- \leftarrow \theta$) at episode completion.
+
+### 3. Experience Replay (`src/agent.py`)
+Tuples $(s_\tau, a_\tau, G_{\tau:\tau+n})$ are pushed into a circular replay buffer (`maxlen = 50`). Once buffer occupancy exceeds `start_replay = 30`, uniform random mini-batches break temporal autocorrelation between sequential candlestick transitions.
+
+### 4. Behavior vs. Execution Policy Separation (`src/agent.py`)
+- **Training (Behavior Policy):** Inventory-masked decaying $\varepsilon$-greedy ($\varepsilon_0 = 1.0 \to \varepsilon_{\min} = 0.1$) with uniform random tie-breaking `argmax`.
+- **Evaluation (Execution Policy):** Applies Softmax over predicted Q-values, $\pi(a \mid s) = \mathrm{softmax}(Q(s, \cdot))$, and triggers an entry/exit only when $\pi(a \mid s) > \theta_{\text{threshold}}$. This confidence gate suppresses marginal, noise-driven signals.
 
 ---
 
