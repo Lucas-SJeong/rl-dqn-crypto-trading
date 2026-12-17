@@ -1,184 +1,164 @@
-"""n-Step TD Episodic Training Loop for the Trading Deep Q-Network (TDQN)."""
+"""Vectorized training loop with validation-based checkpoint selection (no test peeking)."""
 
-import math
-from typing import List
+from dataclasses import dataclass
+import time
+from typing import Dict, List, Optional, Sequence
 
 import numpy as np
-import pandas as pd
 
-from .agent import TDQNAgent
-from .config import (
-    BUY,
-    HOLD,
-    LONG_INVENTORY,
-    NO_INVENTORY,
-    SELL,
-    SHORT_INVENTORY,
-    TDQNConfig,
-)
-from .model import recall_q_values
+from .agent import TDQNAgent, seed_everything
+from .config import TDQNConfig
+from .data_preprocessing import AssetArray
+from .env import VectorTradingEnv, legal_action_masks
+from .evaluator import evaluate_agent_multi_asset
+from .replay import NStepAccumulator
 
 
-def build_state_vector(
-    row: pd.Series,
-    inventory: float,
-    hold_time: int,
-    hold_time_scale: float = 50.0,
-) -> List[float]:
-    """Construct the 12-dimensional MDP state s_t = [10 market features, inventory, tanh(hold/50)]."""
-    state = list(row.values)
-    state.append(inventory)
-    state.append(float(np.tanh(hold_time / hold_time_scale)))
-    return state
-
-
-def run_training_episode(agent: TDQNAgent, data: pd.DataFrame) -> List[int]:
-    """Execute one stochastic intermittent-trading episode with n-step TD replay updates.
-
-    At each decision step t:
-        1. Execute inventory-masked action a_t and compute sparse realized log-return reward r_{t+1}.
-        2. Advance by a stochastic interval `step ~ max(1, N(10, 5))` days to prevent daily over-trading.
-        3. Once tau = t - n + 1 >= 0, compute the n-step bootstrapped return:
-               G_{tau:tau+n} = sum_{k=tau+1}^{min(tau+n, T)} gamma^{k-tau-1} * r_k
-                               + 1[tau + n < T] * gamma^n * Q(s_{tau+n}, a_{tau+n}; theta^-)
-        4. Push (s_tau, a_tau, G_{tau:tau+n}) into replay memory and run a mini-batch update.
-        5. Synchronize target network weights at episode termination.
-    """
-    cfg = agent.config
-    buy_price = 0.0
-    sell_price = 0.0
-    hold_time = 1
-    hold_time_tracker: List[int] = []
-    reward_tracker: List[float] = [0.0]
-
-    # Stochastic episode offset and holding step for intermittent trading generalization
-    max_start = max(1, min(100, len(data) - 10))
-    start = int(np.random.rand() * max_start) + 1
-    step = max(1, int(np.random.normal(cfg.step_mean, cfg.step_std)) + 1)
-
-    curr_inventory = NO_INVENTORY
-    curr_state = build_state_vector(
-        data.iloc[start], curr_inventory, hold_time, cfg.hold_time_scale
-    )
-    state_tracker = [curr_state]
-
-    curr_action = agent.select_training_action(curr_state)
-    action_tracker = [curr_action]
-
-    horizon_t = float("inf")
-    t = 0
-    last_idx = len(data) - step
-
-    for i in range(start, last_idx, step):
-        terminal = (i + step) >= last_idx
-
-        if t < horizon_t:
-            reward = 0.0
-            close_price = max(float(data["close"].iloc[i]), 1e-8)
-
-            if curr_inventory == LONG_INVENTORY:
-                if terminal or curr_action == SELL:
-                    sell_price = close_price
-                    reward = math.log(sell_price / max(buy_price, 1e-8))
-                    hold_time_tracker.append(hold_time)
-                    hold_time = 1
-                    next_inventory = NO_INVENTORY
-                else:
-                    next_inventory = curr_inventory
-
-            elif curr_inventory == SHORT_INVENTORY:
-                if terminal or curr_action == BUY:
-                    buy_price = close_price
-                    reward = math.log(max(sell_price, 1e-8) / buy_price)
-                    hold_time_tracker.append(hold_time)
-                    hold_time = 1
-                    next_inventory = NO_INVENTORY
-                else:
-                    next_inventory = curr_inventory
-
-            else:  # NO_INVENTORY
-                if curr_action == BUY:
-                    next_inventory = LONG_INVENTORY
-                    buy_price = close_price
-                    hold_time = 2
-                elif curr_action == SELL:
-                    next_inventory = SHORT_INVENTORY
-                    sell_price = close_price
-                    hold_time = 2
-                else:
-                    next_inventory = curr_inventory
-
-            reward_tracker.append(reward)
-
-            if curr_action == HOLD and next_inventory != NO_INVENTORY:
-                hold_time += step
-
-            next_state = build_state_vector(
-                data.iloc[i + step], next_inventory, hold_time, cfg.hold_time_scale
-            )
-            state_tracker.append(next_state)
-
-            if terminal:
-                horizon_t = t + 1
-            else:
-                next_action = agent.select_training_action(next_state)
-                action_tracker.append(next_action)
-
-        # Compute n-step TD target for transition at time tau
-        tau = t - cfg.n_step_td + 1
-        if tau >= 0:
-            upper_k = int(min(tau + cfg.n_step_td, horizon_t))
-            g_return = 0.0
-            for k in range(tau + 1, upper_k + 1):
-                g_return += (cfg.gamma ** (k - tau - 1)) * reward_tracker[k]
-
-            if tau + cfg.n_step_td < horizon_t:
-                bootstrap_state = np.asarray(state_tracker[tau + cfg.n_step_td])
-                bootstrap_action = action_tracker[tau + cfg.n_step_td]
-                q_bootstrap = recall_q_values(
-                    agent.target_net, bootstrap_state, cfg.n_state
-                )[bootstrap_action]
-                g_return += (cfg.gamma ** cfg.n_step_td) * float(q_bootstrap)
-
-            agent.remember(state_tracker[tau], action_tracker[tau], g_return)
-            agent.replay_update()
-
-        if terminal:
-            break
-
-        curr_state = next_state
-        curr_action = next_action
-        curr_inventory = next_inventory
-        t += 1
-
-    # Episodic hard update of the target Q-network
-    agent.sync_target_network()
-    return hold_time_tracker
+@dataclass
+class TrainResult:
+    agent: TDQNAgent
+    best_val_score: float
+    best_step: int
+    best_state_dict: Optional[Dict]
+    final_state_dict: Dict
+    history: List[Dict[str, float]]
+    elapsed_sec: float
 
 
 def train_tdqn(
-    train_data: pd.DataFrame,
+    train_assets: List[AssetArray],
+    val_assets: Optional[Sequence[AssetArray]],
     config: TDQNConfig,
-    episodes: int = 50,
-    resume: bool = True,
-) -> TDQNAgent:
-    """Train a TDQN agent over `episodes` episodes and save learned Q-network weights."""
+    save_best_path: Optional[str] = None,
+    verbose: bool = False,
+) -> TrainResult:
+    """Train one TDQN seed on `train_assets`, selecting best checkpoint solely on `val_assets`."""
+    t0 = time.perf_counter()
+    seed_everything(config.seed)
+
+    env = VectorTradingEnv(
+        assets=train_assets,
+        num_envs=config.num_envs,
+        episode_len=config.episode_len,
+        cost_rate=config.cost_rate,
+        reward_mode=config.reward_mode,
+        allow_short=config.allow_short,
+        hold_time_scale=config.hold_time_scale,
+        pnl_scale=config.pnl_scale,
+        seed=config.seed,
+    )
     agent = TDQNAgent(config)
+    accum = NStepAccumulator(config.num_envs, config.n_step_td, config.gamma)
 
-    if resume and agent.load_weights(config.weights_path):
-        print(f"[TDQN] Loaded existing weights from {config.weights_path}")
-    else:
-        print("[TDQN] Initialized fresh Q-network weights")
+    obs, masks = env.reset()
+    n_vec = config.num_envs
+    n_iters = max(1, (config.total_env_steps + n_vec - 1) // n_vec)
+    next_eval_at = config.eval_every if val_assets else config.total_env_steps + 1
 
-    for ep in range(1, episodes + 1):
-        hold_times = run_training_episode(agent, train_data)
-        avg_hold = float(np.mean(hold_times)) if hold_times else 0.0
-        print(
-            f"[Episode {ep:03d}/{episodes:03d}] "
-            f"avg_hold={avg_hold:.2f}d | epsilon={agent.epsilon:.4f} | "
-            f"replay_size={len(agent.replay_memory)}"
+    best_val_score = -float("inf")
+    best_step = 0
+    best_sd: Optional[Dict] = None
+    fallback_val_score = -float("inf")
+    fallback_step = 0
+    fallback_sd: Optional[Dict] = None
+
+    loss_buf: List[float] = []
+    q_buf: List[float] = []
+    history: List[Dict[str, float]] = []
+
+    for it in range(1, n_iters + 1):
+        actions = agent.select_training_actions_batch(obs, masks)
+        next_obs, next_masks, raw_rewards, dones, term_obs = env.step(actions)
+        scaled_rewards = raw_rewards * float(config.reward_scale)
+
+        # After force-close on terminal, position is flat (all legal actions valid; gamma_eff=0)
+        buf_next_masks = next_masks.copy()
+        if np.any(dones):
+            buf_next_masks[dones] = legal_action_masks(
+                np.zeros(int(np.sum(dones)), dtype=np.float64), config.allow_short
+            )
+
+        accum.add_batch(
+            states=obs,
+            actions=actions,
+            rewards=scaled_rewards,
+            next_states=term_obs,
+            dones=dones,
+            next_masks=buf_next_masks,
+            buffer=agent.replay,
         )
+        obs = next_obs
+        masks = next_masks
 
-    agent.save_weights(config.weights_path)
-    print(f"[TDQN] Saved trained weights to {config.weights_path}")
-    return agent
+        for u in range(config.updates_per_step):
+            upd = agent.update(return_metrics=(u == 0 and it % 50 == 0))
+            if upd is not None:
+                loss_buf.append(upd[0])
+                q_buf.append(upd[1])
+
+        env_steps = it * n_vec
+        if val_assets and (env_steps >= next_eval_at or it == n_iters):
+            val_res = evaluate_agent_multi_asset(agent, val_assets)
+            agg = val_res["aggregate"]
+            val_sharpe = float(agg["sharpe"])
+            val_trades = int(agg["trade_count"])
+            val_lr = float(agg["cumulative_log_return"])
+
+            mean_loss = float(np.mean(loss_buf)) if loss_buf else 0.0
+            mean_q = float(np.mean(q_buf)) if q_buf else 0.0
+            loss_buf.clear()
+            q_buf.clear()
+
+            rec = {
+                "step": env_steps,
+                "epsilon": agent.epsilon,
+                "loss": mean_loss,
+                "mean_q": mean_q,
+                "val_sharpe": val_sharpe,
+                "val_log_return": val_lr,
+                "val_trades": val_trades,
+                "val_mdd_pct": float(agg["max_drawdown_pct"]),
+            }
+            history.append(rec)
+
+            # Track fallback regardless of trade count in case agent is ultra-conservative
+            if val_sharpe > fallback_val_score:
+                fallback_val_score = val_sharpe
+                fallback_step = env_steps
+                fallback_sd = agent.state_dict_cpu()
+
+            if val_trades >= config.min_val_trades and val_sharpe > best_val_score:
+                best_val_score = val_sharpe
+                best_step = env_steps
+                best_sd = agent.state_dict_cpu()
+
+            if verbose:
+                print(
+                    f"[seed={config.seed} step={env_steps:6d}/{config.total_env_steps}] "
+                    f"eps={agent.epsilon:.3f} loss={mean_loss:.4f} q={mean_q:+.3f} "
+                    f"val_sh={val_sharpe:+.3f} val_lr={val_lr:+.4f} trades={val_trades}"
+                )
+            next_eval_at += config.eval_every
+
+    final_sd = agent.state_dict_cpu()
+    if best_sd is None and fallback_sd is not None:
+        best_sd = fallback_sd
+        best_val_score = fallback_val_score
+        best_step = fallback_step
+
+    if best_sd is not None:
+        agent.load_state_dict_cpu(best_sd)
+
+    if save_best_path is not None:
+        agent.save_weights(save_best_path)
+
+    elapsed = time.perf_counter() - t0
+    return TrainResult(
+        agent=agent,
+        best_val_score=best_val_score,
+        best_step=best_step,
+        best_state_dict=best_sd,
+        final_state_dict=final_sd,
+        history=history,
+        elapsed_sec=elapsed,
+    )

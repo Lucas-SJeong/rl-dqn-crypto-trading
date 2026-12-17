@@ -2,7 +2,11 @@ __pycache__/
 *.py[cod]
 .venv/
 venv/
-data/*.csv
-weights/*.h5
+.pytest_cache/
+data/
+weights/
+results/
 *.h5
+*.pt
+*.pth
 .DS_Store

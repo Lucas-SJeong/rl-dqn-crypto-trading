@@ -1,55 +1,83 @@
-"""Deep Q-Network (MLP function approximator) and action-value utilities."""
+"""PyTorch Q-Network (MLP / Dueling + optional LayerNorm) and action-value utilities."""
 
 import numpy as np
-from tensorflow.keras import Input, optimizers
-from tensorflow.keras.layers import Dense
-from tensorflow.keras.models import Sequential
+import torch
+import torch.nn as nn
 
 
-def build_dqn(
-    n_state: int = 12,
-    n_actions: int = 3,
-    hidden_units: int = 64,
-    learning_rate: float = 0.0003,
-) -> Sequential:
-    """Build a 2-hidden-layer MLP Q-Network approximating Q(s, a; theta).
+class QNetwork(nn.Module):
+    """Feedforward MLP or Dueling Q-network approximating Q(s, a; theta)."""
 
-    Architecture:
-        Input(n_state) -> Dense(64, ReLU) -> Dense(64, ReLU) -> Dense(n_actions, linear)
-    Loss:
-        Mean Squared Error (MSE) against bootstrapped n-step TD targets.
-    Optimizer:
-        Adam with configurable learning rate (alpha).
-    """
-    model = Sequential(
-        [
-            Input(shape=(n_state,)),
-            Dense(hidden_units, activation="relu"),
-            Dense(hidden_units, activation="relu"),
-            Dense(n_actions, activation="linear"),
-        ]
-    )
-    optimizer = optimizers.Adam(learning_rate=learning_rate)
-    model.compile(loss="mse", optimizer=optimizer)
-    return model
+    def __init__(
+        self,
+        n_state: int = 16,
+        n_actions: int = 3,
+        hidden_units: int = 128,
+        dueling: bool = True,
+        layer_norm: bool = True,
+        dropout: float = 0.0,
+    ) -> None:
+        super().__init__()
+        self.n_state = int(n_state)
+        self.n_actions = int(n_actions)
+        self.dueling = bool(dueling)
+
+        layers = []
+        in_dim = self.n_state
+        for _ in range(2):
+            layers.append(nn.Linear(in_dim, hidden_units))
+            if layer_norm:
+                layers.append(nn.LayerNorm(hidden_units))
+            layers.append(nn.SiLU())
+            if dropout > 0.0:
+                layers.append(nn.Dropout(dropout))
+            in_dim = hidden_units
+        self.backbone = nn.Sequential(*layers)
+
+        if self.dueling:
+            self.value_head = nn.Linear(hidden_units, 1)
+            self.adv_head = nn.Linear(hidden_units, self.n_actions)
+        else:
+            self.q_head = nn.Linear(hidden_units, self.n_actions)
+
+        self._init_weights()
+
+    def _init_weights(self) -> None:
+        for m in self.modules():
+            if isinstance(m, nn.Linear):
+                nn.init.orthogonal_(m.weight, gain=np.sqrt(2.0))
+                nn.init.zeros_(m.bias)
+        # Small final-layer init reduces early random Q-value spikes
+        if self.dueling:
+            nn.init.orthogonal_(self.value_head.weight, gain=0.1)
+            nn.init.orthogonal_(self.adv_head.weight, gain=0.1)
+        else:
+            nn.init.orthogonal_(self.q_head.weight, gain=0.1)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        h = self.backbone(x)
+        if not self.dueling:
+            return self.q_head(h)
+        v = self.value_head(h)
+        a = self.adv_head(h)
+        return v + (a - a.mean(dim=-1, keepdim=True))
 
 
-def recall_q_values(model: Sequential, state: np.ndarray, n_state: int = 12) -> np.ndarray:
-    """Evaluate Q(s, .) for a single 1D state vector."""
-    batch = np.reshape(state, (1, n_state))
-    return model.predict(batch, verbose=0)[0]
+def masked_softmax(
+    q_values: np.ndarray,
+    legal_mask: np.ndarray,
+    temperature: float = 1.0,
+) -> np.ndarray:
+    """Numerically stable Softmax over legal actions only."""
+    t = max(float(temperature), 1e-6)
+    scaled = np.where(legal_mask, np.asarray(q_values, dtype=np.float64) / t, -np.inf)
+    max_val = np.max(scaled, axis=-1, keepdims=True)
+    exp_vals = np.where(legal_mask, np.exp(scaled - max_val), 0.0)
+    denom = np.sum(exp_vals, axis=-1, keepdims=True)
+    return exp_vals / np.maximum(denom, 1e-12)
 
 
-def tie_breaking_argmax(values: np.ndarray) -> int:
-    """Return an index achieving the maximum value, breaking ties uniformly at random."""
-    arr = np.asarray(values)
-    max_val = np.max(arr)
-    indices = np.where(arr == max_val)[0]
-    return int(np.random.choice(indices))
-
-
-def softmax(q_values: np.ndarray) -> np.ndarray:
-    """Numerically stable Softmax mapping Q-values to action confidence probabilities."""
-    shifted = np.asarray(q_values, dtype=np.float64) - np.max(q_values)
-    exp_vals = np.exp(shifted)
-    return exp_vals / np.sum(exp_vals)
+def resolve_device(device: str = "auto") -> torch.device:
+    if device == "auto":
+        return torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    return torch.device(device)

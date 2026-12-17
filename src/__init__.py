@@ -1,13 +1,34 @@
-"""Trading Deep Q-Network (TDQN) package for cryptocurrency asset trading."""
+"""Trading Deep Q-Network (TDQN) package — leak-free PyTorch n-step Double Dueling DQN."""
 
-from .config import BUY, HOLD, LONG_INVENTORY, NO_INVENTORY, SELL, SHORT_INVENTORY, TDQNConfig
+from .agent import TDQNAgent, seed_everything
+from .config import (
+    BARS_PER_YEAR,
+    BUY,
+    DEFAULT_SYMBOLS,
+    HOLD,
+    LONG_INVENTORY,
+    NO_INVENTORY,
+    SELL,
+    SHORT_INVENTORY,
+    TDQNConfig,
+)
+from .data_preprocessing import AssetArray, FEATURE_COLUMNS
+from .model import QNetwork, masked_softmax
 
 __all__ = [
+    "AssetArray",
+    "BARS_PER_YEAR",
     "BUY",
-    "SELL",
+    "DEFAULT_SYMBOLS",
+    "FEATURE_COLUMNS",
     "HOLD",
-    "NO_INVENTORY",
     "LONG_INVENTORY",
+    "NO_INVENTORY",
+    "QNetwork",
+    "SELL",
     "SHORT_INVENTORY",
+    "TDQNAgent",
     "TDQNConfig",
+    "masked_softmax",
+    "seed_everything",
 ]
